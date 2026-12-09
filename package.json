@@ -1,0 +1,29 @@
+{
+  "name": "wecom-assistant-bridge",
+  "version": "0.1.0",
+  "description": "WeCom intelligent-robot WebSocket bridge that hands messages to a webhook assistant and relays replies",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "wecom-assistant-bridge": "./src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dry-run": "node src/index.js --mode mock",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "wecom",
+    "work-weixin",
+    "aibot",
+    "websocket",
+    "bridge"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

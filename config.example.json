@@ -1,0 +1,16 @@
+{
+  "mode": "mock",
+  "botId": "",
+  "botSecret": "",
+  "wsUrl": "wss://openws.work.weixin.qq.com",
+  "webhookUrl": "",
+  "webhookSenderKey": "",
+  "replyDir": "./replies",
+  "placeholderText": "收到，稍等",
+  "heartbeatIntervalMs": 30000,
+  "replyTimeoutMs": 1200000,
+  "autoReconnect": true,
+  "stallTimeoutMs": 90000,
+  "reconnectBaseMs": 1000,
+  "reconnectMaxMs": 30000
+}
