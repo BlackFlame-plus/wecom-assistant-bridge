@@ -9,3 +9,6 @@ replies/
 .DS_Store
 .tmp/
 coverage/
+outbox/
+conversations/
+pending/

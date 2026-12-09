@@ -6,6 +6,8 @@ import { WeComClient } from './wecom-client.js';
 import { Bridge } from './bridge.js';
 import { MockWeComServer, MockWebhookServer } from './mock-server.js';
 import { createLogger } from './logger.js';
+import { ConversationStore } from './conversations.js';
+import { OutboxSender } from './outbox.js';
 
 function parseArgs(argv) {
   const out = { mode: null, help: false, demoMessage: '你好，这是一条模拟消息' };
@@ -245,8 +247,31 @@ async function runLive(config) {
     reconnectMaxMs: config.reconnectMaxMs,
     logger: createLogger('wecom'),
   });
-  const bridge = new Bridge({ client, config, logger: createLogger('bridge') });
+  const conversations = new ConversationStore({
+    dir: config.conversationsDir,
+    pendingDir: config.pendingDir,
+    logger: createLogger('conversations'),
+  });
+  const imported = conversations.backfillFromPending();
+  if (imported > 0) {
+    logger.info('Imported earlier conversations from pending', { count: imported });
+  }
+
+  const bridge = new Bridge({
+    client,
+    config,
+    logger: createLogger('bridge'),
+    conversations,
+  });
   bridge.start();
+
+  const outbox = new OutboxSender({
+    client,
+    conversations,
+    outboxDir: config.outboxDir,
+    logger: createLogger('outbox'),
+  });
+  outbox.start();
 
   client.on('reconnecting', (info) => {
     logger.info('Live client reconnect scheduled', info);
@@ -256,6 +281,7 @@ async function runLive(config) {
 
   const shutdown = () => {
     logger.info('Shutting down');
+    outbox.stop();
     bridge.stop();
     client.disconnect();
     process.exit(0);

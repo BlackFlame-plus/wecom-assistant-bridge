@@ -21,12 +21,14 @@ export class Bridge {
     config,
     logger = createLogger('bridge'),
     fetchImpl = globalThis.fetch,
+    conversations = null,
   }) {
     this.client = client;
     this.config = config;
     this.logger = logger;
     this.fetchImpl = fetchImpl;
     this.pending = new Map();
+    this.conversations = conversations;
     this._onMessage = (frame) => {
       this.handleMessage(frame).catch((err) => {
         this.logger.error('Message handling failed', {
@@ -82,6 +84,14 @@ export class Bridge {
       reply_file: replyPath,
     };
     this.pending.set(reqId, context);
+
+    if (this.conversations) {
+      try {
+        this.conversations.record(context);
+      } catch (err) {
+        this.logger.warn('Could not record conversation', { error: err.message });
+      }
+    }
 
     try {
       // 1) Immediate placeholder via streaming respond (finish=false).

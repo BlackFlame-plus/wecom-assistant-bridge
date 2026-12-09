@@ -90,6 +90,24 @@ export function loadConfig(options = {}) {
       cwd,
       String(pick(sources, ['REPLY_DIR', 'replyDir', 'reply_dir'], './replies')),
     ),
+    outboxDir: resolve(
+      cwd,
+      String(pick(sources, ['OUTBOX_DIR', 'outboxDir', 'outbox_dir'], './outbox')),
+    ),
+    conversationsDir: resolve(
+      cwd,
+      String(
+        pick(
+          sources,
+          ['CONVERSATIONS_DIR', 'conversationsDir', 'conversations_dir'],
+          './conversations',
+        ),
+      ),
+    ),
+    pendingDir: resolve(
+      cwd,
+      String(pick(sources, ['PENDING_DIR', 'pendingDir', 'pending_dir'], './pending')),
+    ),
     placeholderText: String(
       pick(sources, ['PLACEHOLDER_TEXT', 'placeholderText'], '收到，稍等'),
     ),
