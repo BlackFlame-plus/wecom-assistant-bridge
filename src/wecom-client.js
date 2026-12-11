@@ -1,349 +1,446 @@
 import { EventEmitter } from 'node:events';
-import WebSocket from 'ws';
-import {
-  Cmd,
-  buildPingFrame,
-  buildRespondStreamFrame,
-  buildSendMsgFrame,
-  buildSubscribeFrame,
-  generateReqId,
-  isAckOk,
-  parseFrame,
-  serializeFrame,
-} from './protocol.js';
+import AiBot, { generateReqId as sdkGenerateReqId } from '@wecom/aibot-node-sdk';
 import { createLogger } from './logger.js';
+import { generateReqId, isAckOk } from './protocol.js';
 
 /**
- * Thin WeCom aibot WebSocket client with optional auto-reconnect.
- * Does not log botId/secret. Tests must not connect to the real host.
+ * Compatibility wrapper around official @wecom/aibot-node-sdk WSClient.
+ * Keeps the bridge/outbox/test surface (replyStreamAndWait, sendMessage shape,
+ * authenticated flag, ack/sent/reconnecting events) while unlocking welcome /
+ * template cards / media upload-download from the SDK.
  */
 export class WeComClient extends EventEmitter {
   constructor(options) {
     super();
-    this.wsUrl = options.wsUrl;
-    this.botId = options.botId;
-    this.botSecret = options.botSecret;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30000;
-    this.autoReconnect = options.autoReconnect ?? true;
-    this.reconnectBaseMs = options.reconnectBaseMs ?? 1000;
-    this.reconnectMaxMs = options.reconnectMaxMs ?? 30000;
-    // Silent-stall threshold: no inbound traffic while "connected".
-    this.stallTimeoutMs =
-      options.stallTimeoutMs ??
-      Math.max(this.heartbeatIntervalMs * 3, 90000);
     this.logger = options.logger ?? createLogger('wecom');
-
-    this.ws = null;
-    this.heartbeatTimer = null;
+    this.autoReconnect = options.autoReconnect ?? true;
     this.authenticated = false;
     this._closing = false;
+    this._framesByReqId = new Map();
     this._reconnectAttempt = 0;
-    this._reconnectTimer = null;
-    this._lastRxAt = 0;
-    this._pendingPingAt = 0;
-    this._connectGeneration = 0;
+
+    const maxReconnectAttempts = this.autoReconnect ? -1 : 0;
+
+    this._sdk = new AiBot.WSClient({
+      botId: options.botId,
+      secret: options.botSecret,
+      wsUrl: options.wsUrl,
+      heartbeatInterval: options.heartbeatIntervalMs ?? 30000,
+      reconnectInterval: options.reconnectBaseMs ?? 1000,
+      maxReconnectAttempts,
+      maxAuthFailureAttempts: -1,
+      logger: {
+        debug: (msg, ...args) => this.logger.debug(String(msg), ...flattenArgs(args)),
+        info: (msg, ...args) => this.logger.info(String(msg), ...flattenArgs(args)),
+        warn: (msg, ...args) => this.logger.warn(String(msg), ...flattenArgs(args)),
+        error: (msg, ...args) => this.logger.error(String(msg), ...flattenArgs(args)),
+      },
+    });
+
+    this._wireSdk();
+  }
+
+  get isConnected() {
+    return Boolean(this._sdk?.isConnected);
   }
 
   connect() {
     if (this._closing) {
       throw new Error('Client is shut down; create a new instance to connect');
     }
-    if (this.ws) {
-      throw new Error('Already connected or connecting');
-    }
-
-    this._clearReconnectTimer();
-    const generation = ++this._connectGeneration;
     this.logger.info('Connecting to WebSocket endpoint', {
       attempt: this._reconnectAttempt || 1,
     });
-    this.ws = new WebSocket(this.wsUrl);
-
-    this.ws.on('open', () => {
-      if (generation !== this._connectGeneration) return;
-      this.logger.info('WebSocket open; sending aibot_subscribe');
-      this._lastRxAt = Date.now();
-      this._pendingPingAt = 0;
-      try {
-        this._send(
-          buildSubscribeFrame({
-            botId: this.botId,
-            secret: this.botSecret,
-          }),
-        );
-        this._startHeartbeat();
-        this.emit('open');
-      } catch (err) {
-        this.logger.error('Failed after open', { error: err.message });
-        this._forceDead('open_send_failed');
-      }
-    });
-
-    this.ws.on('message', (data) => {
-      if (generation !== this._connectGeneration) return;
-      this._noteRx();
-      let frame;
-      try {
-        frame = parseFrame(data);
-      } catch (err) {
-        this.logger.warn('Failed to parse frame', { error: err.message });
-        return;
-      }
-      this._handleFrame(frame);
-    });
-
-    this.ws.on('close', (code, reason) => {
-      if (generation !== this._connectGeneration) return;
-      this._stopHeartbeat();
-      this.authenticated = false;
-      this.ws = null;
-      this.logger.info('WebSocket closed', {
-        code,
-        reason: reason?.toString?.() || '',
-      });
-      this.emit('close', { code, reason: reason?.toString?.() || '' });
-      if (!this._closing && this.autoReconnect) {
-        this._scheduleReconnect('websocket_close');
-      }
-    });
-
-    this.ws.on('error', (err) => {
-      if (generation !== this._connectGeneration) return;
-      this.logger.error('WebSocket error', { error: err.message });
-      this.emit('error', err);
-    });
-
+    this._sdk.connect();
     return this;
   }
 
-  /**
-   * Intentional shutdown: do not reconnect.
-   */
   disconnect() {
     this._closing = true;
-    this._clearReconnectTimer();
-    this._stopHeartbeat();
-    this._teardownSocket();
     this.authenticated = false;
+    this._sdk.disconnect();
   }
 
-  replyStream({ reqId, streamId, content, finish = false }) {
-    const frame = buildRespondStreamFrame({
-      reqId,
+  /**
+   * Compatibility: replyStream({ reqId, streamId, content, finish, msgItem, feedback })
+   */
+  replyStream({
+    reqId,
+    streamId,
+    content,
+    finish = false,
+    msgItem,
+    feedback,
+  }) {
+    const frame = this._requireFrame(reqId);
+    const outbound = {
+      cmd: 'aibot_respond_msg',
+      headers: { req_id: reqId },
+      body: {
+        msgtype: 'stream',
+        stream: {
+          id: streamId,
+          finish: Boolean(finish),
+          content: String(content ?? ''),
+        },
+      },
+    };
+    this.emit('sent', outbound);
+    const pending = this._sdk.replyStream(
+      frame,
+      streamId,
+      String(content ?? ''),
+      Boolean(finish),
+      msgItem,
+      feedback,
+    );
+    pending
+      .then((ack) => {
+        this.emit('ack', ack);
+        if (!isAckOk(ack)) {
+          this.logger.warn('Received ack', {
+            req_id: reqId,
+            errcode: ack?.errcode,
+            errmsg: ack?.errmsg,
+          });
+        }
+      })
+      .catch((err) => {
+        this.logger.error('replyStream failed', { req_id: reqId, error: err.message });
+        this.emit('error', err);
+      });
+    return outbound;
+  }
+
+  async replyStreamAndWait({
+    reqId,
+    streamId,
+    content,
+    finish = false,
+    msgItem,
+    feedback,
+    timeoutMs = 8000,
+  }) {
+    const frame = this._requireFrame(reqId);
+    const outbound = {
+      cmd: 'aibot_respond_msg',
+      headers: { req_id: reqId },
+      body: {
+        msgtype: 'stream',
+        stream: {
+          id: streamId,
+          finish: Boolean(finish),
+          content: String(content ?? ''),
+        },
+      },
+    };
+
+    const ack = await withTimeout(
+      this._sdk.replyStream(
+        frame,
+        streamId,
+        String(content ?? ''),
+        Boolean(finish),
+        msgItem,
+        feedback,
+      ),
+      timeoutMs,
+      `Ack timeout for req_id=${reqId}`,
+    );
+    // Emit after the wire send + ack so tests/teardown don't race the SDK queue.
+    this.emit('sent', outbound);
+    this.emit('ack', ack);
+    if (!isAckOk(ack)) {
+      throw new Error(
+        `aibot_respond_msg rejected: errcode=${ack?.errcode} errmsg=${ack?.errmsg ?? ''}`,
+      );
+    }
+    this.logger.info('respond_msg ack ok', {
+      req_id: reqId,
+      finish: Boolean(finish),
+      errcode: ack?.errcode ?? 0,
+    });
+    return ack;
+  }
+
+  async replyWelcome(frameOrReqId, body) {
+    const frame = this._asFrame(frameOrReqId);
+    const ack = await this._sdk.replyWelcome(frame, body);
+    this.emit('ack', ack);
+    return ack;
+  }
+
+  async replyTemplateCard(frameOrReqId, templateCard, feedback) {
+    const frame = this._asFrame(frameOrReqId);
+    const ack = await this._sdk.replyTemplateCard(frame, templateCard, feedback);
+    this.emit('ack', ack);
+    return ack;
+  }
+
+  async replyStreamWithCard(frameOrReqId, streamId, content, finish = false, options) {
+    const frame = this._asFrame(frameOrReqId);
+    const ack = await this._sdk.replyStreamWithCard(
+      frame,
       streamId,
       content,
       finish,
-    });
-    this._send(frame);
-    return frame;
+      options,
+    );
+    this.emit('ack', ack);
+    return ack;
   }
 
-  sendMessage({ chatid, chatType = 0, content }) {
-    const frame = buildSendMsgFrame({ chatid, chatType, content });
-    this._send(frame);
-    return frame;
+  async updateTemplateCard(frameOrReqId, templateCard, userids) {
+    const frame = this._asFrame(frameOrReqId);
+    const ack = await this._sdk.updateTemplateCard(frame, templateCard, userids);
+    this.emit('ack', ack);
+    return ack;
   }
 
-  _send(frame) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error('WebSocket is not open');
-    }
-    const safeCmd = frame.cmd ?? '(ack)';
-    this.logger.debug('Sending frame', {
-      cmd: safeCmd,
-      req_id: frame.headers?.req_id,
-    });
-    this.ws.send(serializeFrame(frame));
-    this.emit('sent', frame);
-  }
-
-  _noteRx() {
-    this._lastRxAt = Date.now();
-    this._pendingPingAt = 0;
-  }
-
-  _handleFrame(frame) {
-    const cmd = frame.cmd;
-
-    if (!cmd && frame.headers?.req_id) {
-      this.logger.debug('Received ack', {
-        req_id: frame.headers.req_id,
-        errcode: frame.errcode,
-      });
-      if (isAckOk(frame) && !this.authenticated) {
-        this.authenticated = true;
-        this._reconnectAttempt = 0;
-        this.logger.info('Authenticated (subscribe ack)');
-        this.emit('authenticated', frame);
-      }
-      this.emit('ack', frame);
-      return;
-    }
-
-    switch (cmd) {
-      case Cmd.MSG_CALLBACK:
-        this.logger.info('Inbound aibot_msg_callback', {
-          req_id: frame.headers?.req_id,
-          msgid: frame.body?.msgid,
-          chattype: frame.body?.chattype,
-          msgtype: frame.body?.msgtype,
-        });
-        this.emit('message', frame);
-        break;
-      case Cmd.EVENT_CALLBACK: {
-        const eventtype = frame.body?.event?.eventtype;
-        this.logger.info('Inbound aibot_event_callback', {
-          req_id: frame.headers?.req_id,
-          eventtype,
-        });
-        this.emit('event', frame);
-        if (eventtype === 'disconnected_event') {
-          // Another long connection took over (or gateway disconnected us).
-          this._forceDead('disconnected_event');
-        }
-        break;
-      }
-      case 'pong':
-        this.logger.debug('Received pong', { req_id: frame.headers?.req_id });
-        this.emit('pong', frame);
-        break;
-      case Cmd.SUBSCRIBE:
-        break;
-      default: {
-        this.logger.debug('Unhandled frame cmd', { cmd });
-        this.emit('frame', frame);
-        break;
-      }
-    }
-  }
-
-  _startHeartbeat() {
-    this._stopHeartbeat();
-    this.heartbeatTimer = setInterval(() => {
-      this._heartbeatTick();
-    }, this.heartbeatIntervalMs);
-    if (typeof this.heartbeatTimer.unref === 'function') {
-      this.heartbeatTimer.unref();
-    }
-  }
-
-  _heartbeatTick() {
-    if (this._closing || !this.ws) return;
-
-    const now = Date.now();
-    if (this._lastRxAt > 0 && now - this._lastRxAt > this.stallTimeoutMs) {
-      this._forceDead('stall_no_inbound');
-      return;
-    }
-    if (this._pendingPingAt > 0 && now - this._pendingPingAt > this.stallTimeoutMs) {
-      this._forceDead('stall_ping_unacked');
-      return;
-    }
-
-    try {
-      const ping = buildPingFrame(generateReqId('ping'));
-      this._pendingPingAt = now;
-      this._send(ping);
-    } catch (err) {
-      this.logger.warn('Heartbeat failed', { error: err.message });
-      this._forceDead('heartbeat_send_failed');
-    }
-  }
-
-  _stopHeartbeat() {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-  }
-
-  _teardownSocket() {
-    const ws = this.ws;
-    this.ws = null;
-    if (!ws) return;
-    try {
-      // terminate() drops a hung TCP session immediately (silent stall case).
-      if (typeof ws.terminate === 'function') {
-        ws.terminate();
-      } else {
-        ws.close();
-      }
-    } catch {
-      // ignore
-    }
+  async replyMedia(frameOrReqId, mediaType, mediaId, videoOptions) {
+    const frame = this._asFrame(frameOrReqId);
+    const ack = await this._sdk.replyMedia(frame, mediaType, mediaId, videoOptions);
+    this.emit('ack', ack);
+    return ack;
   }
 
   /**
-   * Mark the connection dead, drop the socket, and schedule reconnect.
-   * Used for stalls and disconnected_event; close handler also schedules.
+   * Compatibility sendMessage({ chatid, chatType, content }) plus rich body.
+   * Also accepts SDK-style sendMessage(chatid, body).
    */
-  _forceDead(reason) {
-    if (this._closing) return;
-    this.logger.warn('Connection considered dead; tearing down', { reason });
-    this.authenticated = false;
-    this._stopHeartbeat();
-    // Invalidate handlers before terminate so a synchronous close does not
-    // schedule a second reconnect with reason websocket_close.
-    this._connectGeneration += 1;
-    const hadSocket = Boolean(this.ws);
-    this._teardownSocket();
-    if (this.autoReconnect) {
-      this._scheduleReconnect(reason);
-    } else if (hadSocket) {
-      this.emit('close', { code: 4000, reason });
+  async sendMessage(chatidOrOpts, maybeBody) {
+    let chatid;
+    let body;
+    let syncCompatFrame = null;
+
+    if (typeof chatidOrOpts === 'object' && chatidOrOpts && maybeBody === undefined) {
+      const opts = chatidOrOpts;
+      chatid = opts.chatid;
+      if (opts.body) {
+        body = opts.body;
+      } else if (opts.msgtype) {
+        body = { ...opts };
+        delete body.chatid;
+        delete body.chatType;
+        delete body.chat_type;
+      } else {
+        body = {
+          msgtype: 'markdown',
+          markdown: { content: String(opts.content ?? '') },
+        };
+        if (opts.chatType != null || opts.chat_type != null) {
+          body.chat_type = Number(opts.chatType ?? opts.chat_type);
+        }
+      }
+      syncCompatFrame = {
+        cmd: 'aibot_send_msg',
+        headers: { req_id: generateReqId('send') },
+        body: {
+          chatid,
+          chat_type: body.chat_type ?? opts.chatType ?? opts.chat_type ?? 0,
+          ...body,
+        },
+      };
+      this.emit('sent', syncCompatFrame);
+    } else {
+      chatid = chatidOrOpts;
+      body = maybeBody;
     }
+
+    const ack = await this._sdk.sendMessage(chatid, body);
+    this.emit('ack', ack);
+    if (syncCompatFrame && ack?.headers?.req_id) {
+      syncCompatFrame.headers.req_id = ack.headers.req_id;
+      syncCompatFrame.errcode = ack.errcode;
+      syncCompatFrame.errmsg = ack.errmsg;
+    }
+    // Prefer ack (has errcode); keep compat frame fields for callers that read body.
+    return ack ?? syncCompatFrame;
   }
 
-  _clearReconnectTimer() {
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
-  }
-
-  _scheduleReconnect(reason) {
-    if (this._closing || !this.autoReconnect) return;
-    if (this._reconnectTimer) return;
-
-    this._reconnectAttempt += 1;
-    const exp = Math.min(this._reconnectAttempt - 1, 5);
-    const delay = Math.min(
-      this.reconnectMaxMs,
-      this.reconnectBaseMs * 2 ** exp,
+  async sendMediaMessage(chatid, mediaType, mediaId, videoOptions) {
+    const ack = await this._sdk.sendMediaMessage(
+      chatid,
+      mediaType,
+      mediaId,
+      videoOptions,
     );
-    this.logger.info('Scheduling reconnect', {
-      reason,
-      attempt: this._reconnectAttempt,
-      delay_ms: delay,
-    });
-    this.emit('reconnecting', {
-      reason,
-      attempt: this._reconnectAttempt,
-      delayMs: delay,
-    });
-
-    this._reconnectTimer = setTimeout(() => {
-      this._reconnectTimer = null;
-      this._doReconnect();
-    }, delay);
-    // Do NOT unref: while reconnecting there is no open socket, and an
-    // unref'd timer lets Node exit before the reconnect runs.
+    this.emit('ack', ack);
+    return ack;
   }
 
-  _doReconnect() {
-    if (this._closing || !this.autoReconnect) return;
-    if (this.ws) {
-      this._teardownSocket();
-    }
-    this.authenticated = false;
-    this.logger.info('Reconnecting WebSocket', {
-      attempt: this._reconnectAttempt,
+  async uploadMedia(fileBuffer, options) {
+    return this._sdk.uploadMedia(fileBuffer, options);
+  }
+
+  async downloadFile(url, aesKey) {
+    return this._sdk.downloadFile(url, aesKey);
+  }
+
+  waitForAck(reqId, { timeoutMs = 8000 } = {}) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off('ack', onAck);
+        reject(new Error(`Ack timeout for req_id=${reqId}`));
+      }, timeoutMs);
+
+      const onAck = (frame) => {
+        if (frame?.headers?.req_id !== reqId) return;
+        clearTimeout(timer);
+        this.off('ack', onAck);
+        resolve(frame);
+      };
+      this.on('ack', onAck);
     });
-    try {
-      this.connect();
-    } catch (err) {
-      this.logger.error('Reconnect connect() failed', { error: err.message });
-      this._scheduleReconnect('connect_failed');
+  }
+
+  _wireSdk() {
+    this._sdk.on('connected', () => {
+      this.logger.info('WebSocket open; sending aibot_subscribe');
+      this.emit('open');
+    });
+
+    this._sdk.on('authenticated', () => {
+      this.authenticated = true;
+      this._reconnectAttempt = 0;
+      this.logger.info('Authenticated (subscribe ack)');
+      this.emit('authenticated');
+    });
+
+    this._sdk.on('disconnected', (reason) => {
+      this.authenticated = false;
+      this.logger.info('WebSocket closed', { reason: String(reason ?? '') });
+      this.emit('close', { code: 0, reason: String(reason ?? '') });
+    });
+
+    this._sdk.on('reconnecting', (attempt) => {
+      this._reconnectAttempt = Number(attempt) || this._reconnectAttempt + 1;
+      const info = {
+        reason: 'sdk_reconnect',
+        attempt: this._reconnectAttempt,
+        delayMs: null,
+      };
+      this.logger.info('Scheduling reconnect', info);
+      this.emit('reconnecting', info);
+    });
+
+    this._sdk.on('error', (err) => {
+      this.logger.error('WebSocket error', { error: err?.message || String(err) });
+      this.emit('error', err);
+    });
+
+    this._sdk.on('message', (frame) => {
+      this._rememberFrame(frame);
+      this.logger.info('Inbound aibot_msg_callback', {
+        req_id: frame?.headers?.req_id,
+        msgid: frame?.body?.msgid,
+        chattype: frame?.body?.chattype,
+        msgtype: frame?.body?.msgtype,
+      });
+      this.emit('message', frame);
+    });
+
+    this._sdk.on('event', (frame) => {
+      this._rememberFrame(frame);
+      const eventtype = frame?.body?.event?.eventtype;
+      this.logger.info('Inbound aibot_event_callback', {
+        req_id: frame?.headers?.req_id,
+        eventtype,
+      });
+      this.emit('event', frame);
+      if (eventtype) {
+        this.emit(`event.${eventtype}`, frame);
+      }
+    });
+
+    // Official SDK deliberately does NOT auto-reconnect after disconnected_event
+    // (avoids fighting the new owner). This bridge wants the opposite: reclaim
+    // the long connection when WorkBuddy / another client kicks us.
+    this._sdk.on('event.disconnected_event', () => {
+      if (this._closing || !this.autoReconnect) return;
+      this.authenticated = false;
+      this._reconnectAttempt += 1;
+      this.logger.warn('Connection considered dead; tearing down', {
+        reason: 'disconnected_event',
+      });
+      this.emit('reconnecting', {
+        reason: 'disconnected_event',
+        attempt: this._reconnectAttempt,
+        delayMs: 100,
+      });
+      try {
+        this._sdk.disconnect();
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (this._closing) return;
+        try {
+          this._sdk.connect();
+        } catch (err) {
+          this.logger.error('Reconnect after disconnected_event failed', {
+            error: err.message,
+          });
+        }
+      }, 100);
+    });
+  }
+
+  _rememberFrame(frame) {
+    const reqId = frame?.headers?.req_id;
+    if (!reqId) return;
+    this._framesByReqId.set(reqId, frame);
+    // Bound memory for long-running processes.
+    if (this._framesByReqId.size > 2000) {
+      const first = this._framesByReqId.keys().next().value;
+      this._framesByReqId.delete(first);
     }
   }
+
+  _requireFrame(reqId) {
+    const frame = this._framesByReqId.get(reqId);
+    if (!frame) {
+      // Synthetic headers-only frame — SDK reply methods mainly need req_id.
+      return { headers: { req_id: reqId } };
+    }
+    return frame;
+  }
+
+  _asFrame(frameOrReqId) {
+    if (typeof frameOrReqId === 'string') {
+      return this._requireFrame(frameOrReqId);
+    }
+    if (frameOrReqId?.headers?.req_id) {
+      this._rememberFrame(frameOrReqId);
+      return frameOrReqId;
+    }
+    throw new Error('frame or reqId required');
+  }
+}
+
+export { sdkGenerateReqId as sdkGenerateReqId };
+
+function flattenArgs(args) {
+  if (!args?.length) return [];
+  // Our logger expects a single meta object; SDK may pass multiple values.
+  if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+    return [args[0]];
+  }
+  return [{ detail: args.map(String).join(' ') }];
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }

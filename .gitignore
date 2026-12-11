@@ -5,6 +5,7 @@ config.local.json
 config.json
 data/
 replies/
+inbound/
 *.log
 .DS_Store
 .tmp/

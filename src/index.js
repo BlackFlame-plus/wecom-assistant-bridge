@@ -30,20 +30,25 @@ function printHelp() {
 
 Usage:
   node src/index.js --mode mock     # local fake WeCom + optional mock webhook (default)
-  node src/index.js --mode live     # real WeCom (requires credentials; NOT connected in this project yet)
+  node src/index.js --mode live     # real WeCom (needs WECOM_ALLOW_LIVE=1 + credentials)
 
-Environment / config names (see .env.example and config.example.json):
-  WECOM_MODE, WECOM_BOT_ID, WECOM_BOT_SECRET, WECOM_WS_URL,
-  WEBHOOK_URL, WEBHOOK_SENDER_KEY, REPLY_DIR, PLACEHOLDER_TEXT,
-  HEARTBEAT_INTERVAL_MS, REPLY_TIMEOUT_MS
+Full capability / webhook / reply / outbox contracts: see README.md
 
-Reply files:
-  Write JSON to <REPLY_DIR>/<request_id>.json
-  { "request_id": "<req_id>", "content": "assistant reply" }
+Key env (see .env.example):
+  WECOM_MODE, WECOM_BOT_ID, WECOM_BOT_SECRET, WECOM_ALLOW_LIVE,
+  WEBHOOK_URL, WEBHOOK_SENDER_KEY, REPLY_DIR, OUTBOX_DIR,
+  PLACEHOLDER_TEXT, WELCOME_TEXT, WELCOME_CARD_JSON
+
+Passive reply file:
+  <REPLY_DIR>/<request_id>.json
+  { "request_id": "<req_id>", "content": "..." }
+  Also: template_card | image|file|voice|video + media_id
+
+Proactive outbox:
+  <OUTBOX_DIR>/*.json  →  aibot_send_msg (to: last | request_id | chatid)
 
 Safety:
-  Default mode is mock. Live mode talks to WeCom and would kick any existing
-  long connection for the same bot. This project has not been connected yet.
+  Default mode is mock. Live kicks any other long connection for the same bot.
 `);
 }
 

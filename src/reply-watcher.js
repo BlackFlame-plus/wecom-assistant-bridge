@@ -12,6 +12,15 @@ export function ensureReplyDir(replyDir) {
   }
 }
 
+/**
+ * Parse assistant reply file.
+ * Supported shapes:
+ * - { request_id, content }                         → stream text finish
+ * - { request_id, msgtype:'stream', content, msg_item? }
+ * - { request_id, msgtype:'template_card', template_card }
+ * - { request_id, msgtype:'image'|'file'|'voice'|'video', media_id, ... }
+ * - { request_id, msgtype:'markdown', content }      → stream text (compat)
+ */
 export function parseReplyFile(filePath) {
   const raw = readFileSync(filePath, 'utf8');
   const data = JSON.parse(raw);
@@ -19,16 +28,46 @@ export function parseReplyFile(filePath) {
     throw new Error('Reply file must be a JSON object');
   }
   const requestId = data.request_id || data.requestId || data.req_id;
-  const content = data.content ?? data.reply ?? data.text;
   if (!requestId) {
     throw new Error('Reply file missing request_id');
   }
-  if (content == null || String(content).trim() === '') {
+
+  let msgtype = data.msgtype || null;
+  if (!msgtype && data.template_card) msgtype = 'template_card';
+  if (!msgtype && data.media_id) msgtype = data.media_type || 'file';
+  if (!msgtype) msgtype = 'stream';
+
+  const content = data.content ?? data.reply ?? data.text ?? null;
+  const needsText =
+    msgtype === 'stream' || msgtype === 'markdown' || msgtype === 'text';
+  if (needsText && (content == null || String(content).trim() === '')) {
     throw new Error('Reply file missing content');
   }
+  if (msgtype === 'template_card' && !data.template_card) {
+    throw new Error('Reply file missing template_card');
+  }
+  if (
+    (msgtype === 'image' ||
+      msgtype === 'file' ||
+      msgtype === 'voice' ||
+      msgtype === 'video') &&
+    !data.media_id
+  ) {
+    throw new Error('Reply file missing media_id');
+  }
+
   return {
     request_id: String(requestId),
-    content: String(content),
+    msgtype,
+    content: content == null ? null : String(content),
+    template_card: data.template_card ?? null,
+    media_id: data.media_id ?? null,
+    media_type: data.media_type ?? msgtype,
+    msg_item: data.msg_item ?? null,
+    feedback: data.feedback ?? null,
+    video_title: data.video_title ?? data.title ?? null,
+    video_description: data.video_description ?? data.description ?? null,
+    raw: data,
   };
 }
 
@@ -78,7 +117,10 @@ export function waitForReplyFile({
         }
         settled = true;
         cleanup();
-        logger.info('Reply file ready', { request_id: requestId });
+        logger.info('Reply file ready', {
+          request_id: requestId,
+          msgtype: reply.msgtype,
+        });
         resolve(reply);
       } catch (err) {
         // File may still be writing; keep waiting unless timeout.

@@ -198,6 +198,7 @@ test('handoff flow: placeholder → webhook → reply file → final stream', as
     assert.equal(finalFrame.body.stream.id, streamId);
     assert.equal(finalFrame.headers.req_id, reqId);
 
+    await waitFor(() => mockWecom.findRespondFrames(reqId).length >= 2);
     const respondOnServer = mockWecom.findRespondFrames(reqId);
     assert.ok(respondOnServer.length >= 2);
 

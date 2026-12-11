@@ -111,6 +111,23 @@ export function loadConfig(options = {}) {
     placeholderText: String(
       pick(sources, ['PLACEHOLDER_TEXT', 'placeholderText'], '收到，稍等'),
     ),
+    welcomeText: String(
+      pick(sources, ['WELCOME_TEXT', 'welcomeText', 'welcome_text'], ''),
+    ),
+    welcomeCard: (() => {
+      const raw = pick(
+        sources,
+        ['WELCOME_CARD_JSON', 'welcomeCard', 'welcome_card'],
+        '',
+      );
+      if (!raw) return null;
+      if (typeof raw === 'object') return raw;
+      try {
+        return JSON.parse(String(raw));
+      } catch {
+        return null;
+      }
+    })(),
     heartbeatIntervalMs: toInt(
       pick(sources, ['HEARTBEAT_INTERVAL_MS', 'heartbeatIntervalMs'], 30000),
       30000,

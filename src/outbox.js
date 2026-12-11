@@ -177,9 +177,28 @@ export class OutboxSender {
       this.finish(file, data.result.ok ? this.sentDir : this.failedDir, data, data.result);
       return;
     }
+    const msgtype = data.msgtype || (data.template_card ? 'template_card' : 'markdown');
     const content = data.content ?? data.text;
-    if (content == null || String(content).trim() === '') {
+    const needsText = msgtype === 'markdown' || msgtype === 'text' || msgtype === 'stream';
+    if (needsText && (content == null || String(content).trim() === '')) {
       this.finish(file, this.failedDir, data, { ok: false, error: 'missing content' });
+      return;
+    }
+    if (msgtype === 'template_card' && !data.template_card) {
+      this.finish(file, this.failedDir, data, {
+        ok: false,
+        error: 'missing template_card',
+      });
+      return;
+    }
+    if (
+      (msgtype === 'image' ||
+        msgtype === 'file' ||
+        msgtype === 'voice' ||
+        msgtype === 'video') &&
+      !data.media_id
+    ) {
+      this.finish(file, this.failedDir, data, { ok: false, error: 'missing media_id' });
       return;
     }
 
@@ -204,34 +223,57 @@ export class OutboxSender {
       }
     }
 
-    let frame;
+    let ack;
     try {
-      frame = this.client.sendMessage({
-        chatid: rcpt.chatid,
-        chatType: rcpt.chat_type,
-        content: String(content),
-      });
+      if (
+        msgtype === 'image' ||
+        msgtype === 'file' ||
+        msgtype === 'voice' ||
+        msgtype === 'video'
+      ) {
+        ack = await this.client.sendMediaMessage(
+          rcpt.chatid,
+          msgtype,
+          data.media_id,
+          {
+            title: data.video_title || data.title || undefined,
+            description: data.video_description || data.description || undefined,
+          },
+        );
+      } else if (msgtype === 'template_card') {
+        ack = await this.client.sendMessage(rcpt.chatid, {
+          msgtype: 'template_card',
+          chat_type: rcpt.chat_type,
+          template_card: data.template_card,
+        });
+      } else {
+        ack = await this.client.sendMessage({
+          chatid: rcpt.chatid,
+          chatType: rcpt.chat_type,
+          content: String(content),
+        });
+      }
     } catch (err) {
       this.finish(file, this.failedDir, data, { ok: false, error: err.message });
       this.logger.error('Outbox send failed', { error: err.message });
       return;
     }
 
-    const sendReqId = frame.headers?.req_id;
-    const ack = await this.waitForAck(sendReqId);
+    const sendReqId = ack?.headers?.req_id;
+    const ok = isAckOk(ack);
     const result = {
-      ok: ack.ok,
+      ok,
       send_req_id: sendReqId,
       chat_type: rcpt.chat_type,
       target_request_id: rcpt.request_id ?? null,
+      msgtype,
     };
-    if (!ack.ok) {
-      result.error = ack.timeout
-        ? '等待企微确认超时'
-        : `企微返回错误 errcode=${ack.errcode} ${ack.errmsg ?? ''}`.trim();
+    if (!ok) {
+      result.error =
+        `企微返回错误 errcode=${ack?.errcode} ${ack?.errmsg ?? ''}`.trim();
     }
-    this.finish(file, ack.ok ? this.sentDir : this.failedDir, data, result);
-    this.logger.info(ack.ok ? 'Outbox proactive send ok' : 'Outbox proactive send failed', {
+    this.finish(file, ok ? this.sentDir : this.failedDir, data, result);
+    this.logger.info(ok ? 'Outbox proactive send ok' : 'Outbox proactive send failed', {
       file: basename(file),
       send_req_id: sendReqId,
       error: result.error,

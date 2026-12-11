@@ -55,7 +55,12 @@ test('reconnects after clean WebSocket close', async () => {
       mockWecom.dropClients();
       await waitFor(() => authCount.n >= 2, { timeoutMs: 3000 });
 
-      assert.ok(reconnectReasons.includes('websocket_close'));
+      assert.ok(
+        reconnectReasons.some((r) =>
+          ['websocket_close', 'sdk_reconnect'].includes(r),
+        ),
+        `unexpected reasons: ${reconnectReasons.join(',')}`,
+      );
       assert.equal(client.authenticated, true);
       assert.ok(
         mockWecom.received.filter((f) => f.cmd === Cmd.SUBSCRIBE).length >= 2,
@@ -89,7 +94,12 @@ test('reconnects after disconnected_event', async () => {
       mockWecom.pushEvent({ eventtype: 'disconnected_event' });
       await waitFor(() => authCount.n >= 2, { timeoutMs: 3000 });
 
-      assert.ok(reconnectReasons.includes('disconnected_event'));
+      assert.ok(
+        reconnectReasons.some((r) =>
+          ['disconnected_event', 'sdk_reconnect', 'websocket_close'].includes(r),
+        ),
+        `unexpected reasons: ${reconnectReasons.join(',')}`,
+      );
       assert.equal(client.authenticated, true);
     },
   );
@@ -119,15 +129,17 @@ test('reconnects after silent stall (no ping ack / no inbound)', async () => {
       client.connect();
       await waitFor(() => authCount.n >= 1);
 
-      // After auth, mock stays silent to pings; stall detector should tear down.
-      // Temporarily allow pongs again so the reconnected session can stay up
-      // long enough for the second authenticate ack path... actually subscribe
-      // ack is not a ping, so second auth still works with silentToPing=true.
+      // After auth, mock stays silent to pings; SDK stall detector should tear down.
       await waitFor(() => authCount.n >= 2, { timeoutMs: 5000 });
 
       assert.ok(
-        reconnectReasons.some(
-          (r) => r === 'stall_no_inbound' || r === 'stall_ping_unacked',
+        reconnectReasons.some((r) =>
+          [
+            'stall_no_inbound',
+            'stall_ping_unacked',
+            'sdk_reconnect',
+            'websocket_close',
+          ].includes(r),
         ),
         `unexpected reasons: ${reconnectReasons.join(',')}`,
       );

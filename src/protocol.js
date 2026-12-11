@@ -108,12 +108,14 @@ export function extractTextContent(body = {}) {
         .map((item) => item.text?.content ?? item.content ?? '')
         .join('\n');
     }
+    case 'voice':
+      return body.voice?.content ? String(body.voice.content) : '[voice]';
     case 'image':
       return '[image]';
-    case 'voice':
-      return '[voice]';
     case 'file':
       return '[file]';
+    case 'video':
+      return '[video]';
     case 'event':
       return `[event:${body.event?.eventtype ?? 'unknown'}]`;
     case undefined:
@@ -123,6 +125,55 @@ export function extractTextContent(body = {}) {
       return `[unsupported:${_exhaustive}]`;
     }
   }
+}
+
+/**
+ * Extract media download hints for webhook assistants (url + aeskey).
+ * Does not download; caller may use client.downloadFile.
+ */
+export function extractMediaMeta(body = {}) {
+  const msgtype = body.msgtype;
+  if (msgtype === 'image' && body.image) {
+    return {
+      media_type: 'image',
+      url: body.image.url ?? null,
+      aeskey: body.image.aeskey ?? null,
+    };
+  }
+  if (msgtype === 'file' && body.file) {
+    return {
+      media_type: 'file',
+      url: body.file.url ?? null,
+      aeskey: body.file.aeskey ?? null,
+    };
+  }
+  if (msgtype === 'video' && body.video) {
+    return {
+      media_type: 'video',
+      url: body.video.url ?? null,
+      aeskey: body.video.aeskey ?? null,
+    };
+  }
+  if (msgtype === 'mixed') {
+    const items = body.mixed?.msg_item ?? [];
+    return {
+      media_type: 'mixed',
+      items: items.map((item) => {
+        if (item?.msgtype === 'image' && item.image) {
+          return {
+            msgtype: 'image',
+            url: item.image.url ?? null,
+            aeskey: item.image.aeskey ?? null,
+          };
+        }
+        return {
+          msgtype: item?.msgtype ?? 'text',
+          content: item?.text?.content ?? null,
+        };
+      }),
+    };
+  }
+  return null;
 }
 
 export function chatTypeToSendType(chattype) {

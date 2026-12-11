@@ -126,6 +126,8 @@ export class MockWeComServer {
     chatid = 'CHAT_DEMO',
     userid = 'user_demo',
     msgid = generateReqId('msg'),
+    /** When true (default for disconnected_event), close sockets after push. */
+    closeAfter = eventtype === 'disconnected_event',
   } = {}) {
     const frame = {
       cmd: Cmd.EVENT_CALLBACK,
@@ -141,6 +143,10 @@ export class MockWeComServer {
       },
     };
     this._broadcast(frame);
+    if (closeAfter) {
+      // Mirror real WeCom: after disconnected_event the server drops the socket.
+      setTimeout(() => this.dropClients(), 0);
+    }
     return frame;
   }
 
@@ -197,12 +203,22 @@ export class MockWeComServer {
       case Cmd.RESPOND_MSG:
       case Cmd.SEND_MSG:
       case Cmd.RESPOND_WELCOME:
-      case Cmd.RESPOND_UPDATE: {
+      case Cmd.RESPOND_UPDATE:
+      case 'aibot_upload_media_init':
+      case 'aibot_upload_media_chunk':
+      case 'aibot_upload_media_finish': {
+        const ackBody =
+          cmd === 'aibot_upload_media_finish'
+            ? { media_id: `media_${reqId}` }
+            : cmd === 'aibot_upload_media_init'
+              ? { upload_id: `upload_${reqId}` }
+              : undefined;
         socket.send(
           serializeFrame({
             headers: { req_id: reqId },
             errcode: 0,
             errmsg: 'ok',
+            ...(ackBody ? { body: ackBody } : {}),
           }),
         );
         break;
