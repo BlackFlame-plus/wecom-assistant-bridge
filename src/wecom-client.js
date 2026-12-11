@@ -326,9 +326,8 @@ export class WeComClient extends EventEmitter {
       this._reconnectTimer = null;
       this._doReconnect();
     }, delay);
-    if (typeof this._reconnectTimer.unref === 'function') {
-      this._reconnectTimer.unref();
-    }
+    // Do NOT unref: while reconnecting there is no open socket, and an
+    // unref'd timer lets Node exit before the reconnect runs.
   }
 
   _doReconnect() {
